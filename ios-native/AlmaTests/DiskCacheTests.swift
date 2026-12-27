@@ -112,5 +112,69 @@ final class DiskCacheTests: XCTestCase {
         XCTAssertNil(AlmaAPI(backend: CountingBackend()).disk)
         XCTAssertFalse(AlmaAPI.isImmutable("/api/files-abs-binary?path=/x.png"))
         XCTAssertTrue(AlmaAPI.isImmutable("/api/gallery/cache/inline-abc.png"))
+        XCTAssertTrue(AlmaAPI.isImmutable("/api/gallery/cache/inline-abc.png?thumb=800"))
+        XCTAssertTrue(AlmaAPI.isImmutable("/api/herdr/image/0123456789abcdef0123456789abcdef.png?thumb=800"))
+        XCTAssertFalse(AlmaAPI.isImmutable("/api/gallery/cache/inline-abc.png?thumb=800&v=1"))
+        XCTAssertFalse(AlmaAPI.isImmutable("/api/gallery/cache/inline-abc.png?thumb=bad"))
+        XCTAssertFalse(AlmaAPI.isImmutable("/api/files-abs-binary?path=/x.png&thumb=800"))
+    }
+
+    func testThumbnailPathsOnlyTargetSupportedServerRoutes() {
+        XCTAssertEqual(AlmaAPI.thumbnailPath(for: "http://localhost:23001/api/gallery/cache/upload-1.png", size: 800),
+                       "/api/gallery/cache/upload-1.png?thumb=800")
+        XCTAssertEqual(AlmaAPI.thumbnailPath(for: "/api/gallery/cache/joined/a.png,b.png", size: 800),
+                       "/api/gallery/cache/joined/a.png,b.png?thumb=800")
+        XCTAssertEqual(AlmaAPI.thumbnailPath(for: "/api/herdr/image/0123456789abcdef0123456789abcdef.png", size: 800),
+                       "/api/herdr/image/0123456789abcdef0123456789abcdef.png?thumb=800")
+        XCTAssertEqual(AlmaAPI.thumbnailPath(for: "/api/herdr/file?path=/tmp/shot.png", size: 800),
+                       "/api/herdr/file?path=/tmp/shot.png&thumb=800")
+        XCTAssertEqual(AlmaAPI.thumbnailPath(for: "/api/herdr/sent?pane=p1&path=/tmp/photo.png", size: 800),
+                       "/api/herdr/sent?pane=p1&path=/tmp/photo.png&thumb=800")
+        XCTAssertEqual(AlmaAPI.thumbnailPath(for: "/Users/me/outputs/chart.png", size: 800),
+                       "/api/files-abs-binary?path=/Users/me/outputs/chart.png&thumb=800")
+        XCTAssertNil(AlmaAPI.thumbnailPath(for: "/api/bots/pictures/0123456789abcdef0123456789abcdef", size: 800))
+        XCTAssertNil(AlmaAPI.thumbnailPath(for: "/api/boards/cards/c1/attachments/a1?thumb=512", size: 800))
+        XCTAssertNil(AlmaAPI.thumbnailPath(for: "https://example.com/a.png", size: 800))
+        XCTAssertNil(AlmaAPI.thumbnailPath(for: "data:image/png;base64,AA==", size: 800))
+        XCTAssertNil(AlmaAPI.thumbnailPath(for: "/api/gallery/cache/upload-1.png", size: 0))
+    }
+
+    func testThumbnailsAndOriginalsCacheSeparatelyAndReuseCachedOriginal() async throws {
+        let backend = CountingBackend()
+        let api = AlmaAPI(backend: backend, scope: "mac-1", disk: DiskCache(directory: dir, capacity: 1 << 20))
+        let gallery = "http://localhost:23001/api/gallery/cache/upload-abcdef0123456789.png"
+
+        backend.body = Data("thumb".utf8)
+        let preview = try await api.imageData(url: gallery, thumb: 800)
+        XCTAssertEqual(preview, Data("thumb".utf8))
+        // Repeated preview fetch hits DiskCache with no extra relay trip.
+        XCTAssertEqual(try await api.imageData(url: gallery, thumb: 800), Data("thumb".utf8))
+        XCTAssertEqual(backend.gets, ["/api/gallery/cache/upload-abcdef0123456789.png?thumb=800"])
+
+        // Opening full screen fetches the original URL without ?thumb=.
+        backend.body = Data("original".utf8)
+        let full = try await api.imageData(url: gallery)
+        XCTAssertEqual(full, Data("original".utf8))
+        XCTAssertEqual(backend.gets, [
+            "/api/gallery/cache/upload-abcdef0123456789.png?thumb=800",
+            "/api/gallery/cache/upload-abcdef0123456789.png",
+        ])
+
+        // Once the original is cached on disk, even a preview request for a new
+        // size reuses it locally without hitting the network again.
+        XCTAssertEqual(try await api.imageData(url: gallery, thumb: 512), Data("original".utf8))
+        XCTAssertEqual(backend.gets.count, 2)
+    }
+
+    func testForgettingACorruptThumbnailFetchesItAgain() async throws {
+        let backend = CountingBackend()
+        let api = AlmaAPI(backend: backend, scope: "mac-1", disk: DiskCache(directory: dir, capacity: 1 << 20))
+        let gallery = "/api/gallery/cache/upload-deadbeef.png"
+        backend.body = Data("<html>".utf8)
+        _ = try await api.imageData(url: gallery, thumb: 800)
+        api.forgetImage(url: gallery, thumb: 800)
+        backend.body = Data("thumb".utf8)
+        XCTAssertEqual(try await api.imageData(url: gallery, thumb: 800), Data("thumb".utf8))
+        XCTAssertEqual(backend.gets.count, 2)
     }
 }

@@ -1,7 +1,13 @@
 package herdr
 
 import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -328,6 +334,63 @@ func TestImage(t *testing.T) {
 	w, err = do(t, reg, "HEAD", "/api/herdr/image/"+name, "", "")
 	if err != nil || w.Code != 200 || w.Body.Len() != 0 || w.Header().Get("Content-Length") != "8" || w.Header().Get("ETag") != etag {
 		t.Fatal(w.Code, w.Body.Len(), w.Header(), err)
+	}
+}
+
+func TestImageThumb(t *testing.T) {
+	reg, s := setup(t)
+	s.DataDir = t.TempDir()
+	name := strings.Repeat("cd", 16) + ".png"
+	dir := filepath.Join(s.DataDir, "herdr", "images")
+	os.MkdirAll(dir, 0o755)
+	img := image.NewRGBA(image.Rect(0, 0, 1600, 1200))
+	for y := range 1200 {
+		for x := range 1600 {
+			h := uint32(x*374761393+y*668265263) ^ uint32((x>>3)*1274126177)
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*255)/1600) ^ uint8(h>>24&0x1f),
+				G: uint8((y*255)/1200) ^ uint8(h>>16&0x1f),
+				B: uint8(((x+y)*255)/2800) ^ uint8(h>>8&0x1f),
+				A: 255,
+			})
+		}
+	}
+	var raw bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&raw, img); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, name), raw.Bytes(), 0o644)
+
+	w := want(t, reg, "GET", "/api/herdr/image/"+name+"?thumb=800", "", "", 200)
+	if w.Header().Get("Content-Type") != "image/jpeg" || w.Header().Get("Cache-Control") != "private, max-age=31536000, immutable" {
+		t.Fatalf("thumb headers: %v", w.Header())
+	}
+	if w.Body.Len() >= raw.Len() {
+		t.Fatalf("thumb (%d bytes) not smaller than original (%d bytes)", w.Body.Len(), raw.Len())
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(w.Body.Bytes()))
+	if err != nil || cfg.Width != 800 || cfg.Height != 600 {
+		t.Fatalf("thumb dims %dx%d err=%v, want 800x600", cfg.Width, cfg.Height, err)
+	}
+
+	// Without ?thumb=, original PNG is returned unchanged.
+	wOrig := want(t, reg, "GET", "/api/herdr/image/"+name, "", "", 200)
+	if wOrig.Header().Get("Content-Type") != "image/png" || !bytes.Equal(wOrig.Body.Bytes(), raw.Bytes()) {
+		t.Fatalf("original mismatch: ct=%q len=%d", wOrig.Header().Get("Content-Type"), wOrig.Body.Len())
+	}
+
+	// /api/herdr/file?path=...&thumb=800 serves a thumbnail from the uploads dir too.
+	upDir := filepath.Join(s.DataDir, "herdr", "uploads")
+	os.MkdirAll(upDir, 0o755)
+	upFile := filepath.Join(upDir, "shot.png")
+	os.WriteFile(upFile, raw.Bytes(), 0o644)
+	wFile := want(t, reg, "GET", "/api/herdr/file?path="+url.QueryEscape(upFile)+"&thumb=512", "", "", 200)
+	if wFile.Header().Get("Content-Type") != "image/jpeg" || wFile.Header().Get("Cache-Control") != "private, max-age=60" {
+		t.Fatalf("file thumb headers: %v", wFile.Header())
+	}
+	cfgFile, err := jpeg.DecodeConfig(bytes.NewReader(wFile.Body.Bytes()))
+	if err != nil || cfgFile.Width != 512 || cfgFile.Height != 384 {
+		t.Fatalf("file thumb dims %dx%d err=%v, want 512x384", cfgFile.Width, cfgFile.Height, err)
 	}
 }
 

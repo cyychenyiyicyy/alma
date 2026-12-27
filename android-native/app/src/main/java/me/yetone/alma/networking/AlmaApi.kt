@@ -203,9 +203,12 @@ class AlmaApi(val backend: Backend, val scope: String? = null, disk: DiskCache? 
      * changes, so the image stayed a grey box for good, even after the
      * computer was updated (Discord: tangcuyu).
      */
-    fun forgetImage(url: String) {
+    fun forgetImage(url: String, thumb: Int? = null) {
         val d = disk ?: return
         val s = scope ?: return
+        if (thumb != null) {
+            thumbnailPath(url, thumb)?.takeIf { isImmutable(it) }?.let { d.remove(DiskCache.key(s, it, "")) }
+        }
         val path = backendImagePath(url)?.takeIf { isImmutable(it) } ?: return
         d.remove(DiskCache.key(s, path, ""))
     }
@@ -677,8 +680,9 @@ class AlmaApi(val backend: Backend, val scope: String? = null, disk: DiskCache? 
         return UploadedVoice(url, j["mediaType"]?.string ?: mediaType, j["size"]?.long ?: data.size.toLong())
     }
 
-    /** Fetch bytes for an image URL the server handed us; host-local URLs go through the backend. */
-    suspend fun imageData(url: String): ByteArray {
+    /** Fetch bytes for an image URL the server handed us; host-local URLs go through the backend.
+     *  Pass [thumb] to request a resized preview (`?thumb=<px>`) for chat bubbles; null fetches the original file. */
+    suspend fun imageData(url: String, thumb: Int? = null): ByteArray {
         if (url.startsWith("data:")) {
             val comma = url.indexOf(',')
             if (comma < 0) throw ApiError(0, "Bad data URL")
@@ -686,6 +690,19 @@ class AlmaApi(val backend: Backend, val scope: String? = null, disk: DiskCache? 
                 java.util.Base64.getDecoder().decode(url.substring(comma + 1))
             } catch (_: Throwable) {
                 throw ApiError(0, "Bad data URL")
+            }
+        }
+        if (thumb != null) {
+            thumbnailPath(url, thumb)?.let { thumbPath ->
+                // Reuse the full original when it is already cached on disk so opening
+                // a chat never re-fetches a thumbnail for an image the user already viewed.
+                val d = disk
+                val s = scope
+                val fullPath = backendImagePath(url)
+                if (d != null && s != null && fullPath != null && isImmutable(fullPath)) {
+                    withContext(Dispatchers.IO) { d.data(DiskCache.key(s, fullPath, "")) }?.let { return it }
+                }
+                return cachedBody(thumbPath, if (isImmutable(thumbPath)) "" else null)
             }
         }
         backendImagePath(url)?.let { return cachedBody(it, if (isImmutable(it)) "" else null) }
@@ -745,13 +762,50 @@ class AlmaApi(val backend: Backend, val scope: String? = null, disk: DiskCache? 
         /**
          * Gallery-cache files never change under their name: it is the
          * content's hash (`upload-`, `inline-`, `attachment-<sha256>`) or a
-         * message id and index written once (electron/server.ts). Any other
-         * path, such as a file on the computer an agent may write again, is
-         * fetched every time.
+         * message id and index written once (electron/server.ts), nor do their
+         * `?thumb=<px>` derivatives. Any other path or query, such as a file
+         * on the computer an agent may write again, is fetched every time.
          */
-        fun isImmutable(path: String): Boolean =
-            (path.startsWith("/api/gallery/cache/") || path.startsWith("/api/herdr/image/") || path.startsWith("/api/bots/pictures/")) &&
-                !path.contains('?')
+        fun isImmutable(path: String): Boolean {
+            val q = path.indexOf('?')
+            val base = if (q >= 0) path.substring(0, q) else path
+            if (!base.startsWith("/api/gallery/cache/") && !base.startsWith("/api/herdr/image/") && !base.startsWith("/api/bots/pictures/")) {
+                return false
+            }
+            if (q < 0) return true
+            val query = path.substring(q + 1)
+            if (!query.startsWith("thumb=") || query.length <= 6) return false
+            return query.substring(6).all { it in '0'..'9' }
+        }
+
+        /**
+         * The `?thumb=<size>` backend path for a chat image preview, or null
+         * when [src] is remote, inline (`data:`), already carries a `thumb`
+         * query, or points at a route without thumbnailing (e.g. bot avatars).
+         */
+        fun thumbnailPath(src: String, size: Int): String? {
+            if (size <= 0) return null
+            val path = backendImagePath(src) ?: return null
+            if (!supportsThumb(path)) return null
+            val sep = if ('?' in path) '&' else '?'
+            return "$path${sep}thumb=$size"
+        }
+
+        private fun supportsThumb(path: String): Boolean {
+            if ('#' in path) return false
+            val q = path.indexOf('?')
+            val base = if (q >= 0) path.substring(0, q) else path
+            if (q >= 0) {
+                for (item in path.substring(q + 1).split('&')) {
+                    if (item == "thumb" || item.startsWith("thumb=")) return false
+                }
+            }
+            return base.startsWith("/api/gallery/cache/") ||
+                base.startsWith("/api/herdr/image/") ||
+                base == "/api/herdr/file" ||
+                base == "/api/herdr/sent" ||
+                base == "/api/files-abs-binary"
+        }
 
         /** `http://localhost:23001/api/gallery/cache/x.png` → `/api/gallery/cache/x.png` */
         /**

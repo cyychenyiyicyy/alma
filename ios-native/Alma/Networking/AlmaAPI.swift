@@ -147,12 +147,24 @@ final class AlmaAPI: Sendable {
     }
 
     /// Gallery-cache and herdr transcript image files never change under their
-    /// name (content SHA-256 hash or write-once message id/index). Any other
-    /// path, such as a file on the Mac an agent may write again, is fetched
-    /// every time.
+    /// name (content SHA-256 hash or write-once message id/index), nor do their
+    /// `?thumb=<px>` derivatives. Any other path or query, such as a file on
+    /// the Mac an agent may write again, is fetched every time.
     static func isImmutable(_ path: String) -> Bool {
-        (path.hasPrefix("/api/gallery/cache/") || path.hasPrefix("/api/herdr/image/")
-            || path.hasPrefix("/api/bots/pictures/")) && !path.contains("?")
+        let base: Substring
+        let query: Substring?
+        if let q = path.firstIndex(of: "?") {
+            base = path[..<q]
+            query = path[path.index(after: q)...]
+        } else {
+            base = path[...]
+            query = nil
+        }
+        guard base.hasPrefix("/api/gallery/cache/") || base.hasPrefix("/api/herdr/image/")
+            || base.hasPrefix("/api/bots/pictures/") else { return false }
+        guard let query else { return true }
+        guard query.hasPrefix("thumb="), query.count > 6 else { return false }
+        return query.dropFirst(6).allSatisfy { $0.isASCII && $0.isNumber }
     }
 
     func check(_ r: HTTPResponse) throws -> HTTPResponse {
@@ -741,18 +753,34 @@ final class AlmaAPI: Sendable {
     /// route, a page in its place) was kept on disk under a name that never
     /// changes, so the image stayed a grey box for good, even after the
     /// computer was updated (Discord: tangcuyu).
-    func forgetImage(url: String) {
-        guard let disk, let scope, let path = Self.backendImagePath(for: url), Self.isImmutable(path) else { return }
-        disk.remove(DiskCache.key(scope, path, ""))
+    func forgetImage(url: String, thumb: Int? = nil) {
+        guard let disk, let scope else { return }
+        if let thumb, let thumbPath = Self.thumbnailPath(for: url, size: thumb), Self.isImmutable(thumbPath) {
+            disk.remove(DiskCache.key(scope, thumbPath, ""))
+        }
+        if let path = Self.backendImagePath(for: url), Self.isImmutable(path) {
+            disk.remove(DiskCache.key(scope, path, ""))
+        }
     }
 
     /// Fetch bytes for an image URL the server handed us. Host-local gallery
     /// URLs are rewritten onto this backend so they resolve through the tunnel.
-    func imageData(url: String) async throws -> Data {
+    /// Pass `thumb` to request a resized preview (`?thumb=<px>`) for chat
+    /// bubbles; nil fetches the original file.
+    func imageData(url: String, thumb: Int? = nil) async throws -> Data {
         if url.hasPrefix("data:") {
             guard let comma = url.firstIndex(of: ","),
                   let data = Data(base64Encoded: String(url[url.index(after: comma)...])) else { throw APIError(status: 0, message: "Bad data URL") }
             return data
+        }
+        if let thumb, let thumbPath = Self.thumbnailPath(for: url, size: thumb) {
+            // Reuse the full original when it is already cached on disk so opening
+            // a chat never re-fetches a thumbnail for an image the user already viewed.
+            if let scope, let disk, let fullPath = Self.backendImagePath(for: url), Self.isImmutable(fullPath),
+               let hit = disk.data(for: DiskCache.key(scope, fullPath, "")) {
+                return hit
+            }
+            return try await cachedBody(thumbPath, version: Self.isImmutable(thumbPath) ? "" : nil)
         }
         if let path = Self.backendImagePath(for: url) {
             return try await cachedBody(path, version: Self.isImmutable(path) ? "" : nil)
@@ -760,6 +788,34 @@ final class AlmaAPI: Sendable {
         guard let u = URL(string: url) else { throw APIError(status: 0, message: "Bad URL") }
         let (data, _) = try await URLSession.shared.data(from: u)
         return data
+    }
+
+    /// The `?thumb=<size>` backend path for a chat image preview, or nil when
+    /// `src` is remote, inline (`data:`), already carries a `thumb` query, or
+    /// points at a route without thumbnailing (e.g. bot avatars).
+    static func thumbnailPath(for src: String, size: Int) -> String? {
+        guard size > 0, let path = backendImagePath(for: src), supportsThumb(path) else { return nil }
+        let sep = path.contains("?") ? "&" : "?"
+        return "\(path)\(sep)thumb=\(size)"
+    }
+
+    private static func supportsThumb(_ path: String) -> Bool {
+        guard !path.contains("#") else { return false }
+        let base: Substring
+        if let q = path.firstIndex(of: "?") {
+            base = path[..<q]
+            let query = path[path.index(after: q)...]
+            for item in query.split(separator: "&") {
+                if item == "thumb" || item.hasPrefix("thumb=") { return false }
+            }
+        } else {
+            base = path[...]
+        }
+        return base.hasPrefix("/api/gallery/cache/")
+            || base.hasPrefix("/api/herdr/image/")
+            || base == "/api/herdr/file"
+            || base == "/api/herdr/sent"
+            || base == "/api/files-abs-binary"
     }
 
     /// The backend path an image src is fetched from, or nil for a remote

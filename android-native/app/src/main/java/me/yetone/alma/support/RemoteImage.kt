@@ -72,6 +72,10 @@ object ImageCache {
     /** Longest side of a chat image, in pixels, at the least: a full-width
      *  bubble on a 3x phone. A wide picture gets more ([chatPixels]). */
     const val DISPLAY_PIXELS = 1600
+    /** Longest side, in pixels, requested from the server (`?thumb=`) for chat
+     *  previews so bubbles load fast over the relay; opening the viewer still
+     *  fetches the original URL. */
+    const val THUMB_PIXELS = 800
     /** The tallest a chat image is drawn, in dp ([RemoteImage]'s default). */
     const val DISPLAY_HEIGHT = 260
     /** Width to height of the narrowest a chat image is drawn: a longer one
@@ -101,10 +105,10 @@ object ImageCache {
 
     /** Call from composition coroutines; shared fetches run on [fetchScope] so
      *  cancelling one row never poisons another row awaiting the same URL. */
-    suspend fun image(url: String, api: AlmaApi?): Bitmap? =
-        (load(url, api) as? LoadOutcome.Loaded)?.bitmap
+    suspend fun image(url: String, api: AlmaApi?, thumb: Int? = THUMB_PIXELS): Bitmap? =
+        (load(url, api, thumb) as? LoadOutcome.Loaded)?.bitmap
 
-    suspend fun load(url: String, api: AlmaApi?): LoadOutcome {
+    suspend fun load(url: String, api: AlmaApi?, thumb: Int? = THUMB_PIXELS): LoadOutcome {
         val scope = api?.scope
         val key = cacheKey(url, scope)
         images.get(key)?.let { return LoadOutcome.Loaded(it) }
@@ -114,13 +118,13 @@ object ImageCache {
             images.get(key)?.let { return LoadOutcome.Loaded(it) }
             inflight[key] ?: fetchScope.async {
                 val outcome = try {
-                    val data = api.imageData(url)
+                    val data = api.imageData(url, thumb = thumb)
                     val screen = screenPixels()
                     val bmp = withContext(Dispatchers.Default) { decode(data, screen) }
                     if (bmp != null) LoadOutcome.Loaded(bmp)
                     else {
                         Log.app.info("image decode failed for $url (${data.size} bytes)")
-                        withContext(Dispatchers.IO) { api.forgetImage(url) }
+                        withContext(Dispatchers.IO) { api.forgetImage(url, thumb = thumb) }
                         LoadOutcome.Retryable
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {

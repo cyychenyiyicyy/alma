@@ -182,5 +182,36 @@ func TestJoinedAsksForPartsAlone(t *testing.T) {
 		if err := serve(reg, "/api/gallery/cache/joined/"+names, ""); !errors.Is(err, httpx.ErrDefer) {
 			t.Fatal(names, err)
 		}
+		if err := serve(reg, "/api/gallery/cache/joined/"+names+"?thumb=800", ""); !errors.Is(err, httpx.ErrDefer) {
+			t.Fatal(names+"?thumb=800", err)
+		}
+	}
+}
+
+func TestJoinedPictureThumb(t *testing.T) {
+	src := page(1000, 2600, [2]int{})
+	raw, _, _ := cut(t, src, true)
+	data := t.TempDir()
+	dir := filepath.Join(data, "gallery_cache")
+	os.MkdirAll(dir, 0o755)
+	target := "/api/gallery/cache/joined/"
+	for i, b := range raw {
+		name := fmt.Sprintf("part%d.png", i)
+		os.WriteFile(filepath.Join(dir, name), b, 0o644)
+		if i > 0 {
+			target += ","
+		}
+		target += name
+	}
+	reg := router.New("")
+	RegisterCache(reg, data)
+
+	rec, err := routetest.Do(t, reg, "GET", target+"?thumb=800", "")
+	if err != nil || rec.Code != 200 || rec.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("joined thumb: err=%v code=%d ct=%q", err, rec.Code, rec.Header().Get("Content-Type"))
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil || max(cfg.Width, cfg.Height) != 800 {
+		t.Fatalf("joined thumb dims %dx%d err=%v, want long side 800", cfg.Width, cfg.Height, err)
 	}
 }

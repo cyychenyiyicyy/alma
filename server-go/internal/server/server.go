@@ -167,6 +167,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/threadlabels"
 	"github.com/yetone/alma/server-go/internal/threads"
 	"github.com/yetone/alma/server-go/internal/threadshttp"
+	"github.com/yetone/alma/server-go/internal/thumb"
 	"github.com/yetone/alma/server-go/internal/todos"
 	"github.com/yetone/alma/server-go/internal/toolanalysis"
 	"github.com/yetone/alma/server-go/internal/toolapproval"
@@ -1466,7 +1467,11 @@ func New(cfg Config) *Server {
 			}
 			return s.MCP.View()
 		}}
-	workspaces.RegisterAbs(r)
+	var thumbs *thumb.Cache
+	if s.cfg.DataDir != "" {
+		thumbs = thumb.New(filepath.Join(s.cfg.DataDir, "thumb_cache"))
+	}
+	workspaces.RegisterAbs(r, thumbs)
 	(&promptapps.Service{DB: s.DB}).Register(r)
 	s.toolGroupSummaries = s.newToolGroupSummaryService()
 	s.toolGroupSummaries.Register(r)
@@ -1494,7 +1499,7 @@ func New(cfg Config) *Server {
 	handoff.Register(r, s.Bridge.Handoff, s.Questions, s.Approvals) // B78
 	s.herdrRem = herdrremote.New()
 	s.herdrRem.Register(r) // ALMA_NODE_HERDR_REMOTE_HTTP=1 keeps the route in Node
-	s.herdrSvc = &herdr.Service{DataDir: s.cfg.DataDir, RPC: s.Bridge.HerdrRPC, PaneCwd: s.Bridge.HerdrPaneCwd, MutesChanged: s.Bridge.HerdrMutes, PinsChanged: s.Bridge.HerdrPins, GroupsChanged: func(ctx context.Context, groups map[string]herdr.ThreadGroup) error {
+	s.herdrSvc = &herdr.Service{DataDir: s.cfg.DataDir, Thumbs: thumbs, RPC: s.Bridge.HerdrRPC, PaneCwd: s.Bridge.HerdrPaneCwd, MutesChanged: s.Bridge.HerdrMutes, PinsChanged: s.Bridge.HerdrPins, GroupsChanged: func(ctx context.Context, groups map[string]herdr.ThreadGroup) error {
 		o := jsonx.NewObject()
 		for k, g := range groups {
 			goObj := jsonx.NewObject()
@@ -1781,8 +1786,8 @@ func New(cfg Config) *Server {
 	s.Bun = &bun.Sandbox{BunPath: s.bunPath} // G22: Go's resolveBunPath while Node is idle
 	bun.Register(r, s.Bun)
 	gallery.Register(r, s.DB)
-	gallery.RegisterCache(r, s.cfg.DataDir) // B32
-	genui.Register(r)                       // B32
+	gallery.RegisterCache(r, s.cfg.DataDir, thumbs) // B32
+	genui.Register(r)                               // B32
 	// B36: the Responses / Anthropic proxy routes over Chat Completions
 	// (G271: the Anthropic route prepares in Go; Node's prepare keeps the
 	// rest and hands it back).

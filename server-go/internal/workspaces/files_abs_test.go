@@ -1,7 +1,12 @@
 package workspaces
 
 import (
+	"bytes"
 	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -11,6 +16,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/routetest"
+	"github.com/yetone/alma/server-go/internal/thumb"
 )
 
 func TestFilesAbs(t *testing.T) {
@@ -108,4 +114,52 @@ func TestFilesAbsBinaryDownloadDisposition(t *testing.T) {
 	if !strings.HasPrefix(cd, `attachment; filename="`) || !strings.Contains(cd, `filename*=UTF-8''%E6%8A%A5%E5%91%8A%20final.md`) {
 		t.Fatalf("Content-Disposition = %q", cd)
 	}
+}
+
+func TestFilesAbsBinaryThumb(t *testing.T) {
+	dir := t.TempDir()
+	reg := router.New("")
+	RegisterAbs(reg, thumb.New(filepath.Join(dir, "thumbs")))
+
+	img := image.NewRGBA(image.Rect(0, 0, 1600, 1000))
+	for y := range 1000 {
+		for x := range 1600 {
+			h := uint32(x*374761393+y*668265263) ^ uint32((x>>3)*1274126177)
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*255)/1600) ^ uint8(h>>24&0x1f),
+				G: uint8((y*255)/1000) ^ uint8(h>>16&0x1f),
+				B: uint8(((x+y)*255)/2600) ^ uint8(h>>8&0x1f),
+				A: 255,
+			})
+		}
+	}
+	var raw bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&raw, img); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(p, raw.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	q := url.QueryEscape(p)
+
+	// ?thumb=800 serves an 800x500 JPEG thumbnail.
+	w, err := routetest.Do(t, reg, "GET", "/api/files-abs-binary?path="+q+"&thumb=800", "")
+	if err != nil || w.Code != 200 || w.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("thumb: err=%v code=%d ct=%q", err, w.Code, w.Header().Get("Content-Type"))
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(w.Body.Bytes()))
+	if err != nil || cfg.Width != 800 || cfg.Height != 500 {
+		t.Fatalf("thumb dims %dx%d err=%v, want 800x500", cfg.Width, cfg.Height, err)
+	}
+
+	// ?download=1 bypasses thumbnailing and returns original bytes with attachment disposition.
+	w, err = routetest.Do(t, reg, "GET", "/api/files-abs-binary?path="+q+"&thumb=800&download=1", "")
+	if err != nil || w.Code != 200 || !bytes.Equal(w.Body.Bytes(), raw.Bytes()) || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("download: err=%v code=%d len=%d cd=%q", err, w.Code, w.Body.Len(), w.Header().Get("Content-Disposition"))
+	}
+
+	// Missing file with ?thumb=800 still returns 404.
+	missing := url.QueryEscape(filepath.Join(dir, "missing.png"))
+	routetest.Obj(t, reg, "GET", "/api/files-abs-binary?path="+missing+"&thumb=800", "", 404)
 }

@@ -53,6 +53,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/router"
+	"github.com/yetone/alma/server-go/internal/thumb"
 	"github.com/yetone/alma/server-go/internal/toolgroupsummary"
 )
 
@@ -110,6 +111,12 @@ type Service struct {
 	// StepSummaries persists and generates human-readable step group titles
 	// for Herdr chats (POST /api/herdr/step-summaries).
 	StepSummaries *toolgroupsummary.Service
+	// Thumbs caches on-demand ?thumb= responses for image routes; nil falls
+	// back to <DataDir>/thumb_cache.
+	Thumbs *thumb.Cache
+
+	thumbsOnce    sync.Once
+	thumbsDefault *thumb.Cache
 
 	chatStreamsMu sync.Mutex
 	chatStreams   map[*ChatStream]struct{}
@@ -194,6 +201,19 @@ func (s *Service) Register(r *router.Registry) {
 }
 
 func (s *Service) dir() string { return filepath.Join(s.DataDir, "herdr") }
+
+func (s *Service) thumbs() *thumb.Cache {
+	if s.Thumbs != nil {
+		return s.Thumbs
+	}
+	if s.DataDir == "" {
+		return nil
+	}
+	s.thumbsOnce.Do(func() {
+		s.thumbsDefault = thumb.New(filepath.Join(s.DataDir, "thumb_cache"))
+	})
+	return s.thumbsDefault
+}
 
 func (s *Service) clock() time.Time {
 	if s.now != nil {
@@ -283,6 +303,11 @@ func (s *Service) image(w http.ResponseWriter, r *http.Request, _ []byte, _ bool
 	// path isn't checked for one: the name is, above.
 	if err != nil || !st.Mode().IsRegular() {
 		return httpx.ErrDefer
+	}
+	if size := thumb.ParseSize(r); size > 0 {
+		if served, err := s.thumbs().Serve(w, r, file, size, "private, max-age=31536000, immutable"); served {
+			return err
+		}
 	}
 	f, err := os.Open(file)
 	if err != nil {
@@ -428,16 +453,21 @@ func (s *Service) file(w http.ResponseWriter, r *http.Request, _ []byte, _ bool)
 		text(w, r, http.StatusForbidden, "not a place agents keep images")
 		return nil
 	}
-	return serveImage(w, r, real, typ)
+	return s.serveImage(w, r, real, typ)
 }
 
 // serveImage is the route's end: 404 for what is not a file of at most
-// 50 MB, else the file as typ.
-func serveImage(w http.ResponseWriter, r *http.Request, real, typ string) error {
+// 50 MB, else the file as typ (or its ?thumb= preview when requested).
+func (s *Service) serveImage(w http.ResponseWriter, r *http.Request, real, typ string) error {
 	st, err := os.Stat(real)
 	if err != nil || !st.Mode().IsRegular() || st.Size() > 50*1024*1024 {
 		end(w, http.StatusNotFound)
 		return nil
+	}
+	if size := thumb.ParseSize(r); size > 0 {
+		if served, err := s.thumbs().Serve(w, r, real, size, "private, max-age=60"); served {
+			return err
+		}
 	}
 	f, err := os.Open(real)
 	if err != nil {

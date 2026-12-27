@@ -114,5 +114,82 @@ class DiskCacheTest {
         assertNull(AlmaApi(CountingBackend()).disk)
         assertFalse(AlmaApi.isImmutable("/api/files-abs-binary?path=/x.png"))
         assertTrue(AlmaApi.isImmutable("/api/gallery/cache/inline-abc.png"))
+        assertTrue(AlmaApi.isImmutable("/api/gallery/cache/inline-abc.png?thumb=800"))
+        assertTrue(AlmaApi.isImmutable("/api/herdr/image/0123456789abcdef0123456789abcdef.png?thumb=800"))
+        assertFalse(AlmaApi.isImmutable("/api/gallery/cache/inline-abc.png?thumb=800&v=1"))
+        assertFalse(AlmaApi.isImmutable("/api/gallery/cache/inline-abc.png?thumb=bad"))
+        assertFalse(AlmaApi.isImmutable("/api/files-abs-binary?path=/x.png&thumb=800"))
+    }
+
+    @Test fun thumbnailPathsOnlyTargetSupportedServerRoutes() {
+        assertEquals(
+            "/api/gallery/cache/upload-1.png?thumb=800",
+            AlmaApi.thumbnailPath("http://localhost:23001/api/gallery/cache/upload-1.png", 800),
+        )
+        assertEquals(
+            "/api/gallery/cache/joined/a.png,b.png?thumb=800",
+            AlmaApi.thumbnailPath("/api/gallery/cache/joined/a.png,b.png", 800),
+        )
+        assertEquals(
+            "/api/herdr/image/0123456789abcdef0123456789abcdef.png?thumb=800",
+            AlmaApi.thumbnailPath("/api/herdr/image/0123456789abcdef0123456789abcdef.png", 800),
+        )
+        assertEquals(
+            "/api/herdr/file?path=/tmp/shot.png&thumb=800",
+            AlmaApi.thumbnailPath("/api/herdr/file?path=/tmp/shot.png", 800),
+        )
+        assertEquals(
+            "/api/herdr/sent?pane=p1&path=/tmp/photo.png&thumb=800",
+            AlmaApi.thumbnailPath("/api/herdr/sent?pane=p1&path=/tmp/photo.png", 800),
+        )
+        assertEquals(
+            "/api/files-abs-binary?path=%2FUsers%2Fme%2Foutputs%2Fchart.png&thumb=800",
+            AlmaApi.thumbnailPath("/Users/me/outputs/chart.png", 800),
+        )
+        assertNull(AlmaApi.thumbnailPath("/api/bots/pictures/0123456789abcdef0123456789abcdef", 800))
+        assertNull(AlmaApi.thumbnailPath("/api/boards/cards/c1/attachments/a1?thumb=512", 800))
+        assertNull(AlmaApi.thumbnailPath("https://example.com/a.png", 800))
+        assertNull(AlmaApi.thumbnailPath("data:image/png;base64,AA==", 800))
+        assertNull(AlmaApi.thumbnailPath("/api/gallery/cache/upload-1.png", 0))
+    }
+
+    @Test fun thumbnailsAndOriginalsCacheSeparatelyAndReuseCachedOriginal() = runBlocking {
+        val backend = CountingBackend()
+        val api = AlmaApi(backend, "mac-1", DiskCache(dir, 1L shl 20))
+        val gallery = "http://localhost:23001/api/gallery/cache/upload-abcdef0123456789.png"
+
+        backend.body = "thumb".toByteArray()
+        assertArrayEquals("thumb".toByteArray(), api.imageData(gallery, thumb = 800))
+        // Repeated preview fetch hits DiskCache with no extra relay trip.
+        assertArrayEquals("thumb".toByteArray(), api.imageData(gallery, thumb = 800))
+        assertEquals(listOf("/api/gallery/cache/upload-abcdef0123456789.png?thumb=800"), backend.gets)
+
+        // Opening full screen fetches the original URL without ?thumb=.
+        backend.body = "original".toByteArray()
+        assertArrayEquals("original".toByteArray(), api.imageData(gallery))
+        assertEquals(
+            listOf(
+                "/api/gallery/cache/upload-abcdef0123456789.png?thumb=800",
+                "/api/gallery/cache/upload-abcdef0123456789.png",
+            ),
+            backend.gets,
+        )
+
+        // Once the original is cached on disk, even a preview request for a new
+        // size reuses it locally without hitting the network again.
+        assertArrayEquals("original".toByteArray(), api.imageData(gallery, thumb = 512))
+        assertEquals(2, backend.gets.size)
+    }
+
+    @Test fun forgettingACorruptThumbnailFetchesItAgain() = runBlocking {
+        val backend = CountingBackend()
+        val api = AlmaApi(backend, "mac-1", DiskCache(dir, 1L shl 20))
+        val gallery = "/api/gallery/cache/upload-deadbeef.png"
+        backend.body = "<html>".toByteArray()
+        api.imageData(gallery, thumb = 800)
+        api.forgetImage(gallery, thumb = 800)
+        backend.body = "thumb".toByteArray()
+        assertArrayEquals("thumb".toByteArray(), api.imageData(gallery, thumb = 800))
+        assertEquals(2, backend.gets.size)
     }
 }

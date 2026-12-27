@@ -30,6 +30,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/team"
+	"github.com/yetone/alma/server-go/internal/thumb"
 )
 
 // Group is the route group's kill-switch name.
@@ -48,10 +49,17 @@ type service struct{ db func() *sql.DB }
 
 // RegisterCache adds GET /api/gallery/cache/{*path} over
 // <dataDir>/gallery_cache.
-func RegisterCache(r *router.Registry, dataDir string) {
+func RegisterCache(r *router.Registry, dataDir string, cache ...*thumb.Cache) {
 	root := ""
+	var thumbs *thumb.Cache
+	if len(cache) > 0 {
+		thumbs = cache[0]
+	}
 	if dataDir != "" {
 		root = filepath.Join(dataDir, "gallery_cache")
+		if thumbs == nil {
+			thumbs = thumb.New(filepath.Join(dataDir, "thumb_cache"))
+		}
 	}
 	r.Handle(http.MethodGet, "/api/gallery/cache/{*path}", Group, false, func(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
 		rel, ok := cacheRel(r)
@@ -60,6 +68,12 @@ func RegisterCache(r *router.Registry, dataDir string) {
 		}
 		if whole := Joined(root, rel); whole != "" {
 			rel = whole
+		}
+		if size := thumb.ParseSize(r); size > 0 && root != "" {
+			src := filepath.Join(root, filepath.FromSlash(rel))
+			if served, err := thumbs.Serve(w, r, src, size, "public, max-age=86400"); served {
+				return err
+			}
 		}
 		return team.SendStatic(w, r, root, rel, httpx.Common, "public, max-age=86400")
 	})

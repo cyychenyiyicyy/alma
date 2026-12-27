@@ -9,6 +9,7 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/router"
+	"github.com/yetone/alma/server-go/internal/thumb"
 )
 
 // Groups of the absolute-path previews (agent outputs outside a workspace).
@@ -19,9 +20,15 @@ const (
 
 // RegisterAbs adds GET /api/files-abs and /api/files-abs-binary. They need
 // no database: Node reads the path as given, with no workspace behind it.
-func RegisterAbs(r *router.Registry) {
+func RegisterAbs(r *router.Registry, cache ...*thumb.Cache) {
+	var thumbs *thumb.Cache
+	if len(cache) > 0 {
+		thumbs = cache[0]
+	}
 	r.Handle(http.MethodGet, "/api/files-abs", AbsGroup, false, absContent)
-	r.Handle(http.MethodGet, "/api/files-abs-binary", AbsBinaryGroup, false, absBinary)
+	r.Handle(http.MethodGet, "/api/files-abs-binary", AbsBinaryGroup, false, func(w http.ResponseWriter, req *http.Request, body []byte, over bool) error {
+		return absBinary(w, req, thumbs)
+	})
 }
 
 // absPath is Node's `typeof req.query.path === 'string' ? … : ”` plus its
@@ -67,7 +74,7 @@ func absContent(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error 
 	return textPreview(w, r, p, p, maxBytes)
 }
 
-func absBinary(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
+func absBinary(w http.ResponseWriter, r *http.Request, thumbs *thumb.Cache) error {
 	if r.Method != http.MethodGet {
 		return errDefer
 	}
@@ -82,6 +89,13 @@ func absBinary(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
 	if !abs {
 		httpx.Error(w, r, 400, "Absolute file path is required")
 		return nil
+	}
+	if dl := r.URL.Query().Get("download"); dl != "1" && dl != "true" && r.Header.Get("Range") == "" {
+		if size := thumb.ParseSize(r); size > 0 {
+			if served, err := thumbs.Serve(w, r, p, size, "private, no-cache"); served {
+				return err
+			}
+		}
 	}
 	return serveBytes(w, r, p, p)
 }

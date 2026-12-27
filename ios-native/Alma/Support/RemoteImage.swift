@@ -17,6 +17,10 @@ final class ImageCache {
     /// Longest side of a chat image, in pixels, at the least: a full-width
     /// bubble on a 3x phone. A wide picture gets more (`chatPixels`).
     nonisolated static let displayPixels = 1600
+    /// Longest side, in pixels, requested from the server (`?thumb=`) for chat
+    /// previews so bubbles load fast over the relay; opening the viewer still
+    /// fetches the original URL.
+    nonisolated static let thumbPixels = 800
     /// The tallest a chat image is drawn, in points (RemoteImage's default).
     nonisolated static let displayHeight: CGFloat = 260
     /// Width to height of the narrowest a chat image is drawn: a longer one
@@ -73,12 +77,12 @@ final class ImageCache {
         return nil
     }
 
-    func image(for url: String, api: AlmaAPI?) async -> UIImage? {
-        if case .loaded(let img) = await load(url: url, api: api) { return img }
+    func image(for url: String, api: AlmaAPI?, thumb: Int? = Self.thumbPixels) async -> UIImage? {
+        if case .loaded(let img) = await load(url: url, api: api, thumb: thumb) { return img }
         return nil
     }
 
-    func load(url: String, api: AlmaAPI?) async -> LoadOutcome {
+    func load(url: String, api: AlmaAPI?, thumb: Int? = Self.thumbPixels) async -> LoadOutcome {
         let key = Self.cacheKey(for: url, scope: api?.scope)
         if let i = images.object(forKey: key as NSString) { return .loaded(i) }
         if let t = inflight[key] { return await t.value }
@@ -87,7 +91,7 @@ final class ImageCache {
         let task = Task<LoadOutcome, Never> {
             let data: Data
             do {
-                data = try await api.imageData(url: url)
+                data = try await api.imageData(url: url, thumb: thumb)
             } catch let e as APIError {
                 Log.app.info("image load HTTP \(e.status) for \(url): \(e.message)")
                 if e.status == 404 { return .notFound }
@@ -101,7 +105,7 @@ final class ImageCache {
                 Self.decode(data, maxPixels: Self.displayPixels, screen: screen)
             }).value else {
                 Log.app.info("image decode failed for \(url) (\(data.count) bytes)")
-                api.forgetImage(url: url)
+                api.forgetImage(url: url, thumb: thumb)
                 return .retryable
             }
             return .loaded(decoded)

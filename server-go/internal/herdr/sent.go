@@ -22,6 +22,7 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/herdrtranscript"
 	"github.com/yetone/alma/server-go/internal/httpx"
+	"github.com/yetone/alma/server-go/internal/thumb"
 )
 
 // sentState keeps, per session file, how far it was read and the files
@@ -95,6 +96,11 @@ func (s *Service) sentFile(w http.ResponseWriter, r *http.Request, _ []byte, _ b
 	if st.Size() > sentLimit {
 		text(w, r, http.StatusRequestEntityTooLarge, "too large to open here")
 		return nil
+	}
+	if size := thumb.ParseSize(r); size > 0 {
+		if served, err := s.thumbs().Serve(w, r, p, size, "private, no-cache"); served {
+			return err
+		}
 	}
 	h := w.Header()
 	httpx.Common(h)

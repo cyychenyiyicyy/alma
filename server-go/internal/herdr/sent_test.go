@@ -1,8 +1,13 @@
 package herdr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -212,6 +217,53 @@ func TestSentServesEveryChatFormat(t *testing.T) {
 			}
 			want(t, reg, "GET", sentURL("p1", secret), "", "", 404) // the send failed
 		})
+	}
+}
+
+func TestSentThumb(t *testing.T) {
+	dir := t.TempDir()
+	transcript := filepath.Join(dir, "session.jsonl")
+	shot := filepath.Join(dir, "photo.png")
+	img := image.NewRGBA(image.Rect(0, 0, 1600, 1200))
+	for y := range 1200 {
+		for x := range 1600 {
+			h := uint32(x*374761393+y*668265263) ^ uint32((x>>3)*1274126177)
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*255)/1600) ^ uint8(h>>24&0x1f),
+				G: uint8((y*255)/1200) ^ uint8(h>>16&0x1f),
+				B: uint8(((x+y)*255)/2800) ^ uint8(h>>8&0x1f),
+				A: 255,
+			})
+		}
+	}
+	var raw bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&raw, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shot, raw.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write(t, transcript, bashCall(t, "t1", `alma send photo "`+shot+`"`)+bashResult(t, "t1", false))
+	reg := router.New("")
+	svc := &Service{
+		DataDir: t.TempDir(),
+		Transcript: func(context.Context, string) (string, string, string, string, bool, error) {
+			return transcript, "claude", "", "", true, nil
+		},
+	}
+	svc.Register(reg)
+
+	w := want(t, reg, "GET", sentURL("p1", shot)+"&thumb=800", "", "", 200)
+	if w.Header().Get("Content-Type") != "image/jpeg" || w.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("sent thumb headers: %v", w.Header())
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(w.Body.Bytes()))
+	if err != nil || cfg.Width != 800 || cfg.Height != 600 {
+		t.Fatalf("sent thumb dims %dx%d err=%v, want 800x600", cfg.Width, cfg.Height, err)
+	}
+	wOrig := want(t, reg, "GET", sentURL("p1", shot), "", "", 200)
+	if !bytes.Equal(wOrig.Body.Bytes(), raw.Bytes()) {
+		t.Fatalf("original mismatch: got %d want %d bytes", wOrig.Body.Len(), raw.Len())
 	}
 }
 

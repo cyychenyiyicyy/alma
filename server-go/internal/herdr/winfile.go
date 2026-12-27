@@ -61,7 +61,7 @@ func (s *Service) winFile(w http.ResponseWriter, r *http.Request) error {
 		text(w, r, a.status, a.msg)
 		return nil
 	}
-	return serveImage(w, r, a.file, a.typ)
+	return s.serveImage(w, r, a.file, a.typ)
 }
 
 // realpathErr is realpath with its error.

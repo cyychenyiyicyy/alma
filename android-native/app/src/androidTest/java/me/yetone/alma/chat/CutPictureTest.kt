@@ -102,7 +102,7 @@ class CutPictureTest {
         val at = rule.onAllNodesWithContentDescription("Image")[0].getUnclippedBoundsInRoot()
         assertEquals(220f, at.height.value, 1f)
         assertEquals(88f, at.width.value, 1f)
-        assertEquals(listOf("joined/a1.png,a2.png"), computer.asked.toList())
+        assertEquals(listOf("joined/a1.png,a2.png?thumb=800"), computer.asked.toList())
         save("joined")
     }
 
@@ -110,7 +110,7 @@ class CutPictureTest {
         val computer = Computer(joins = false)
         show(computer, "b")
         drawn(2)
-        assertEquals(listOf("joined/b1.png,b2.png", "b1.png", "b2.png"), computer.asked.sortedByDescending { it.length })
+        assertEquals(listOf("joined/b1.png,b2.png?thumb=800", "b1.png?thumb=800", "b2.png?thumb=800"), computer.asked.sortedByDescending { it.length })
         save("parts")
     }
 }

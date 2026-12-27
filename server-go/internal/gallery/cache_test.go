@@ -1,7 +1,12 @@
 package gallery
 
 import (
+	"bytes"
 	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -92,5 +97,67 @@ func TestCacheConditionalDefers(t *testing.T) {
 		if err := serve(reg, "/api/gallery/cache/a.png", hd); !errors.Is(err, httpx.ErrDefer) {
 			t.Errorf("kill switch %s: want defer, got %v", hd, err)
 		}
+	}
+}
+
+func makeDensePNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*7 + y*13) ^ (x >> 2)),
+				G: uint8((x*11 + y*5) ^ (y >> 1)),
+				B: uint8((x*3 + y*17) & 0xff),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestCacheThumb(t *testing.T) {
+	data := t.TempDir()
+	dir := filepath.Join(data, "gallery_cache")
+	os.MkdirAll(dir, 0o755)
+	orig := makeDensePNG(t, 2000, 1200)
+	os.WriteFile(filepath.Join(dir, "big.png"), orig, 0o644)
+	os.WriteFile(filepath.Join(dir, "clip.mp4"), []byte("not-an-image"), 0o644)
+
+	reg := router.New("")
+	RegisterCache(reg, data)
+
+	// Without ?thumb=, old clients receive exact original PNG bytes.
+	recOrig, err := routetest.Do(t, reg, "GET", "/api/gallery/cache/big.png", "")
+	if err != nil || recOrig.Code != 200 || recOrig.Header().Get("Content-Type") != "image/png" || !bytes.Equal(recOrig.Body.Bytes(), orig) {
+		t.Fatalf("original: err=%v code=%d ct=%q len=%d", err, recOrig.Code, recOrig.Header().Get("Content-Type"), recOrig.Body.Len())
+	}
+
+	// With ?thumb=800, server returns a smaller 800x480 JPEG thumbnail.
+	recThumb, err := routetest.Do(t, reg, "GET", "/api/gallery/cache/big.png?thumb=800", "")
+	if err != nil || recThumb.Code != 200 || recThumb.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("thumb: err=%v code=%d ct=%q", err, recThumb.Code, recThumb.Header().Get("Content-Type"))
+	}
+	if recThumb.Body.Len() >= len(orig) {
+		t.Fatalf("thumb (%d bytes) not smaller than original (%d bytes)", recThumb.Body.Len(), len(orig))
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(recThumb.Body.Bytes()))
+	if err != nil || cfg.Width != 800 || cfg.Height != 480 {
+		t.Fatalf("thumb dims %dx%d err=%v, want 800x480", cfg.Width, cfg.Height, err)
+	}
+
+	// Invalid ?thumb= falls back to original.
+	recBad, err := routetest.Do(t, reg, "GET", "/api/gallery/cache/big.png?thumb=abc", "")
+	if err != nil || recBad.Code != 200 || !bytes.Equal(recBad.Body.Bytes(), orig) {
+		t.Fatalf("bad thumb param: err=%v code=%d", err, recBad.Code)
+	}
+
+	// Non-image with ?thumb=800 falls through cleanly (defers to Node static).
+	if err := serve(reg, "/api/gallery/cache/clip.mp4?thumb=800", ""); !errors.Is(err, httpx.ErrDefer) {
+		t.Fatalf("mp4 thumb: want defer, got %v", err)
 	}
 }
